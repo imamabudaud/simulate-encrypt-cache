@@ -31,11 +31,17 @@ cd ../vault-cache
 go run main.go &
 VAULT_PID=$!
 
+echo "Starting vault-cache-local on port ${VAULT_LOCAL_CACHE_PORT}..."
+cd ../vault-cache-local
+go run main.go &
+VAULT_LOCAL_PID=$!
+
 echo ""
 echo "All services started!"
 echo "Bare cache: http://localhost:${BARE_CACHE_PORT}"
 echo "Basic cache: http://localhost:${BASIC_CACHE_PORT}"
 echo "Vault cache: http://localhost:${VAULT_CACHE_PORT}"
+echo "Vault local cache: http://localhost:${VAULT_LOCAL_CACHE_PORT}"
 echo ""
 echo "Press Ctrl+C to stop all services"
 
@@ -43,7 +49,7 @@ echo "Press Ctrl+C to stop all services"
 cleanup() {
     echo ""
     echo "Stopping services..."
-    kill $BARE_PID $BASIC_PID $VAULT_PID 2>/dev/null
+    kill $BARE_PID $BASIC_PID $VAULT_PID $VAULT_LOCAL_PID 2>/dev/null
     docker-compose down
     exit 0
 }

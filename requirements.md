@@ -25,6 +25,13 @@ result is empty response, with 200 ok http status code
 * located on '/vault-cache'
 * run on port 8003
 * expose same endpoint like basic cache, but different logic for encryption or decryption. it uses hashicorp vault DEK encrypt/decrypt. the hashicorp vault is on docker compose
+* put the cache on redis db 3
+
+### vault-cache-local
+* located on 'vault-cache-local'
+* run on port 8004
+* similar to vault-cache system, but uses envelope encryption (data key generation). on encryption flow, client will get two keys from vault: one plaintext data key, one encrypted data key. plaintext key will be used to encrypt data locally with AES-GCM, then client will store cipher text and encrypted key (from vault). on decrypt flow, client will decrypt the encrypted key by asking vault, and once the decrypted key is returned, client can decrypt the cipher text locally. this approach provides better security as plaintext keys never persist in storage. some call it envelope encryption. 
+* put the cache on redis db 4
 
 
 ### tooling
@@ -32,7 +39,8 @@ result is empty response, with 200 ok http status code
 * dump all content in redis via command '/toolings/cmd/main.go dump-all'
 * dump all cache from bare-cache service via command '/toolings/cmd/main.go dump-bare', will dump all cache from db 1 
 * dump all cache from basic-cache service via command '/toolings/cmd/main.go dump-basic', will dump all cache from db 2, it has optional parameter: `--key` where if provided, will decrypt all cache values with that key
-* dump all cache from vault-cache service via command '/toolinmgs/cmd/main.go dump-vault' will dump all cache from db 3 
+* dump all cache from vault-cache service via command '/toolings/cmd/main.go dump-vault' will dump all cache from db 3
+* dump all cache from vault-cache-local service via command '/toolings/cmd/main.go dump-vault-local' will dump all cache from db 4 
 
 
 ## Tech stacks

@@ -20,9 +20,10 @@ type RedisConfig struct {
 	Host string
 	Port string
 	DB   struct {
-		Bare  int
-		Basic int
-		Vault int
+		Bare       int
+		Basic      int
+		Vault      int
+		VaultLocal int
 	}
 }
 
@@ -33,9 +34,10 @@ type VaultConfig struct {
 }
 
 type CacheConfig struct {
-	BarePort  string
-	BasicPort string
-	VaultPort string
+	BarePort       string
+	BasicPort      string
+	VaultPort      string
+	VaultLocalPort string
 }
 
 type LogConfig struct {
@@ -55,13 +57,15 @@ func Load() error {
 			Host: getEnv("REDIS_HOST", "localhost"),
 			Port: getEnv("REDIS_PORT", "6379"),
 			DB: struct {
-				Bare  int
-				Basic int
-				Vault int
+				Bare       int
+				Basic      int
+				Vault      int
+				VaultLocal int
 			}{
-				Bare:  getEnvAsInt("REDIS_DB_BARE", 1),
-				Basic: getEnvAsInt("REDIS_DB_BASIC", 2),
-				Vault: getEnvAsInt("REDIS_DB_VAULT", 3),
+				Bare:       getEnvAsInt("REDIS_DB_BARE", 1),
+				Basic:      getEnvAsInt("REDIS_DB_BASIC", 2),
+				Vault:      getEnvAsInt("REDIS_DB_VAULT", 3),
+				VaultLocal: getEnvAsInt("REDIS_DB_VAULT_LOCAL", 4),
 			},
 		},
 		Vault: VaultConfig{
@@ -70,9 +74,10 @@ func Load() error {
 			TransitPath: getEnv("VAULT_TRANSIT_PATH", "transit/encrypt/cache-key"),
 		},
 		Cache: CacheConfig{
-			BarePort:  getEnv("BARE_CACHE_PORT", "8001"),
-			BasicPort: getEnv("BASIC_CACHE_PORT", "8002"),
-			VaultPort: getEnv("VAULT_CACHE_PORT", "8003"),
+			BarePort:       getEnv("BARE_CACHE_PORT", "8001"),
+			BasicPort:      getEnv("BASIC_CACHE_PORT", "8002"),
+			VaultPort:      getEnv("VAULT_CACHE_PORT", "8003"),
+			VaultLocalPort: getEnv("VAULT_LOCAL_CACHE_PORT", "8004"),
 		},
 		Log: LogConfig{
 			Level: getEnv("LOG_LEVEL", "info"),

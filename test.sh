@@ -36,18 +36,30 @@ curl http://localhost:${VAULT_CACHE_PORT}/cache?key=vault-test \
   -w "\nStatus: %{http_code}\n"
 
 echo ""
+echo "=== Testing Vault Local Cache (Vault Encryption) ==="
+curl -X PUT http://localhost:${VAULT_LOCAL_CACHE_PORT}/cache \
+  -H "Content-Type: application/json" \
+  -d '{"key":"vault-local-test","value":"This is highly sensitive data"}' \
+  -w "\nStatus: %{http_code}\n"
+
+curl http://localhost:${VAULT_LOCAL_CACHE_PORT}/cache?key=vault-local-test \
+  -w "\nStatus: %{http_code}\n"
+
+echo ""
 echo "=== Dumping All Cache Contents ==="
 cd toolings/cmd
-go run main.go dump-all
+go run . dump-all
 
 echo ""
 echo "=== Dumping Basic Cache with Decryption ==="
-go run main.go dump-basic --key "${ENCRYPTION_KEY}"
+go run . dump-basic --key "${ENCRYPTION_KEY}"
 
 echo ""
 echo "=== Simulating Cache Operations ==="
-go run main.go simulate-bare
+go run . simulate-bare
 echo ""
-go run main.go simulate-basic
+go run . simulate-basic
 echo ""
-go run main.go simulate-vault
+go run . simulate-vault
+echo ""
+go run . simulate-vault-local

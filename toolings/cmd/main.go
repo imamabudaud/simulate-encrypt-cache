@@ -3,104 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/rand"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 
 	"substack-redisvault/config"
 
-	"github.com/hashicorp/vault/api"
 	"github.com/redis/go-redis/v9"
 )
-
-type Encryptor struct {
-	key []byte
-}
-
-func NewEncryptor(key string) *Encryptor {
-	keyBytes := make([]byte, 32)
-	copy(keyBytes, []byte(key))
-	return &Encryptor{key: keyBytes}
-}
-
-func (e *Encryptor) Decrypt(ciphertext string) (string, error) {
-	data, err := base64.StdEncoding.DecodeString(ciphertext)
-	if err != nil {
-		return "", err
-	}
-
-	block, err := aes.NewCipher(e.key)
-	if err != nil {
-		return "", err
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(data) < nonceSize {
-		return "", err
-	}
-
-	nonce, ciphertextBytes := data[:nonceSize], data[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertextBytes, nil)
-	if err != nil {
-		return "", err
-	}
-
-	return string(plaintext), nil
-}
-
-type VaultDecryptor struct {
-	client *api.Client
-}
-
-func NewVaultDecryptor() (*VaultDecryptor, error) {
-	config := api.DefaultConfig()
-	config.Address = "http://localhost:8200"
-
-	client, err := api.NewClient(config)
-	if err != nil {
-		return nil, err
-	}
-
-	client.SetToken("myroot")
-
-	return &VaultDecryptor{client: client}, nil
-}
-
-func (v *VaultDecryptor) Decrypt(ciphertext string) (string, error) {
-	secret, err := v.client.Logical().Write("transit/decrypt/cache-key", map[string]interface{}{
-		"ciphertext": ciphertext,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	encodedPlaintext, ok := secret.Data["plaintext"].(string)
-	if !ok {
-		return "", fmt.Errorf("invalid response from vault")
-	}
-
-	// Decode the base64 encoded plaintext
-	plaintext, err := base64.StdEncoding.DecodeString(encodedPlaintext)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode plaintext: %v", err)
-	}
-
-	return string(plaintext), nil
-}
 
 func dumpAll() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -116,12 +30,9 @@ func dumpAll() {
 		os.Exit(1)
 	}
 
-	dbs := []int{config.AppConfig.Redis.DB.Bare, config.AppConfig.Redis.DB.Basic, config.AppConfig.Redis.DB.Vault}
+	dbs := []int{config.AppConfig.Redis.DB.Bare, config.AppConfig.Redis.DB.Basic, config.AppConfig.Redis.DB.Vault, config.AppConfig.Redis.DB.VaultLocal}
 	for i, db := range dbs {
-		rdb = redis.NewClient(&redis.Options{
-			Addr: config.GetRedisAddr(),
-			DB:   db,
-		})
+		rdb = connectRedis(db)
 
 		keys, err := rdb.Keys(ctx, "*").Result()
 		if err != nil {
@@ -146,7 +57,7 @@ func dumpBare() {
 	slog.SetDefault(logger)
 
 	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
+		Addr: os.Getenv("REDIS_HOST") + ":" + os.Getenv("REDIS_PORT"),
 		DB:   1,
 	})
 
@@ -177,16 +88,8 @@ func dumpBasic(decryptKey string) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-		DB:   2,
-	})
-
+	rdb := connectRedis(config.AppConfig.Redis.DB.Basic)
 	ctx := context.Background()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		logger.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
 
 	keys, err := rdb.Keys(ctx, "*").Result()
 	if err != nil {
@@ -221,16 +124,9 @@ func dumpVault() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-		DB:   3,
-	})
+	rdb := connectRedis(config.AppConfig.Redis.DB.Vault)
 
 	ctx := context.Background()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		logger.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
 
 	keys, err := rdb.Keys(ctx, "*").Result()
 	if err != nil {
@@ -262,25 +158,63 @@ func dumpVault() {
 	}
 }
 
+func dumpVaultLocal() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+	rdb := connectRedis(config.AppConfig.Redis.DB.VaultLocal)
+
+	ctx := context.Background()
+
+	keys, err := rdb.Keys(ctx, "*").Result()
+	if err != nil {
+		logger.Error("Failed to get keys", "error", err)
+		os.Exit(1)
+	}
+
+	decryptor, err := NewVaultDataKeyDecryptor()
+	if err != nil {
+		logger.Error("Failed to create Vault data key decryptor", "error", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("=== Vault Local Cache (DB 4) ===")
+	for _, key := range keys {
+		envelopeJSON, err := rdb.Get(ctx, key).Result()
+		if err != nil {
+			logger.Error("Failed to get value", "key", key, "error", err)
+			continue
+		}
+
+		// Parse envelope data
+		var envelopeData struct {
+			Ciphertext   string `json:"ciphertext"`
+			EncryptedKey string `json:"encrypted_key"`
+			KeyVersion   int    `json:"key_version"`
+		}
+		if err := json.Unmarshal([]byte(envelopeJSON), &envelopeData); err != nil {
+			logger.Error("Failed to parse envelope data", "key", key, "error", err)
+			fmt.Printf("Key: %s\nRaw Value: %s\n\n", key, envelopeJSON)
+			continue
+		}
+
+		decryptedVal, err := decryptor.Decrypt(&envelopeData)
+		if err != nil {
+			logger.Error("Failed to decrypt value with envelope encryption", "key", key, "error", err)
+			fmt.Printf("Key: %s\nEncrypted Value: %s\nEncrypted Key: %s\n\n", key, envelopeData.Ciphertext, envelopeData.EncryptedKey)
+			continue
+		}
+		fmt.Printf("Key: %s\nDecrypted Value: %s\n\n", key, decryptedVal)
+	}
+}
+
 func resetAll() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-	})
-
 	ctx := context.Background()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		logger.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
 
-	for db := 1; db <= 3; db++ {
-		rdb = redis.NewClient(&redis.Options{
-			Addr: "localhost:6379",
-			DB:   db,
-		})
+	for db := 1; db <= 4; db++ {
+		rdb := connectRedis(db)
 
 		keys, err := rdb.Keys(ctx, "*").Result()
 		if err != nil {
@@ -306,21 +240,9 @@ func dumpRaw() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-	})
-
 	ctx := context.Background()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		logger.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
-
-	for db := 1; db <= 3; db++ {
-		rdb = redis.NewClient(&redis.Options{
-			Addr: "localhost:6379",
-			DB:   db,
-		})
+	for db := 1; db <= 4; db++ {
+		rdb := connectRedis(db)
 
 		keys, err := rdb.Keys(ctx, "*").Result()
 		if err != nil {
@@ -343,17 +265,6 @@ func dumpRaw() {
 			fmt.Printf("Key: %s\nRaw Value: %s\n\n", key, val)
 		}
 	}
-}
-
-var fruits = []string{
-	"apple", "banana", "orange", "grape", "strawberry", "blueberry", "raspberry",
-	"blackberry", "cherry", "peach", "pear", "plum", "kiwi", "mango", "pineapple",
-	"watermelon", "cantaloupe", "honeydew", "lemon", "lime", "coconut", "avocado",
-	"pomegranate", "fig", "date", "apricot", "nectarine", "papaya", "guava",
-}
-
-func getRandomFruit() string {
-	return fruits[rand.Intn(len(fruits))]
 }
 
 func simulateBare() {
@@ -539,36 +450,64 @@ func simulateVault() {
 	}
 }
 
-func copyEnvFile() {
-	// Check if .env already exists in current directory
-	if _, err := os.Stat(".env"); err == nil {
-		return // .env already exists locally
-	}
+func simulateVaultLocal() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
 
-	// Look for .env in the root directory (two levels up)
-	rootEnvPath := filepath.Join("..", "..", ".env")
-	if _, err := os.Stat(rootEnvPath); os.IsNotExist(err) {
-		return // No .env file in root either
-	}
+	baseURL := "http://localhost:" + config.AppConfig.Cache.VaultLocalPort
+	client := &http.Client{Timeout: 10 * time.Second}
 
-	// Copy .env from root to current directory
-	sourceFile, err := os.Open(rootEnvPath)
-	if err != nil {
-		return // Silently fail if can't open source
-	}
-	defer sourceFile.Close()
+	fmt.Println("=== Simulating Vault Local Cache (Envelope Encryption) ===")
 
-	destFile, err := os.Create(".env")
-	if err != nil {
-		return // Silently fail if can't create destination
-	}
-	defer destFile.Close()
+	for i := 1; i <= 5; i++ {
+		fruit := getRandomFruit()
+		key := fmt.Sprintf("fruit-%d", i)
 
-	_, err = io.Copy(destFile, sourceFile)
-	if err != nil {
-		// Clean up on error
-		os.Remove(".env")
-		return
+		// PUT request
+		putData := map[string]string{
+			"key":   key,
+			"value": fruit,
+		}
+		putJSON, _ := json.Marshal(putData)
+
+		putReq, err := http.NewRequest("PUT", baseURL+"/cache", bytes.NewBuffer(putJSON))
+		if err != nil {
+			logger.Error("Failed to create PUT request", "key", key, "error", err)
+			continue
+		}
+		putReq.Header.Set("Content-Type", "application/json")
+
+		putResp, err := client.Do(putReq)
+		if err != nil {
+			logger.Error("Failed to PUT", "key", key, "error", err)
+			continue
+		}
+		putResp.Body.Close()
+
+		if putResp.StatusCode != 200 {
+			logger.Error("PUT failed", "key", key, "status", putResp.StatusCode)
+			continue
+		}
+
+		// GET request
+		getResp, err := client.Get(baseURL + "/cache?key=" + key)
+		if err != nil {
+			logger.Error("Failed to GET", "key", key, "error", err)
+			continue
+		}
+
+		if getResp.StatusCode != 200 {
+			logger.Error("GET failed", "key", key, "status", getResp.StatusCode)
+			getResp.Body.Close()
+			continue
+		}
+
+		var result bytes.Buffer
+		result.ReadFrom(getResp.Body)
+		getResp.Body.Close()
+
+		fmt.Printf("Iteration %d: PUT key='%s' value='%s' -> GET returned='%s' ✓\n",
+			i, key, fruit, result.String())
 	}
 }
 
@@ -589,11 +528,13 @@ func main() {
 		fmt.Println("  dump-bare")
 		fmt.Println("  dump-basic [--key <decryption_key>]")
 		fmt.Println("  dump-vault")
+		fmt.Println("  dump-vault-local")
 		fmt.Println("  dump-raw")
 		fmt.Println("  reset-all")
 		fmt.Println("  simulate-bare")
 		fmt.Println("  simulate-basic")
 		fmt.Println("  simulate-vault")
+		fmt.Println("  simulate-vault-local")
 		os.Exit(1)
 	}
 
@@ -612,6 +553,8 @@ func main() {
 		dumpBasic(decryptKey)
 	case "dump-vault":
 		dumpVault()
+	case "dump-vault-local":
+		dumpVaultLocal()
 	case "dump-raw":
 		dumpRaw()
 	case "reset-all":
@@ -622,6 +565,8 @@ func main() {
 		simulateBasic()
 	case "simulate-vault":
 		simulateVault()
+	case "simulate-vault-local":
+		simulateVaultLocal()
 	default:
 		fmt.Printf("Unknown command: %s\n", command)
 		os.Exit(1)
